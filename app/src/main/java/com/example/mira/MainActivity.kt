@@ -48,7 +48,6 @@ import androidx.compose.ui.unit.sp
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +76,7 @@ data class ChatModel(
     var isDownloaded: Boolean = false,
     var isDownloading: Boolean = false,
     var downloadId: Long? = null,
-    var downloadProgress: Int = 0 // --- NEW: To track download progress
+    var downloadProgress: Int = 0
 )
 
 data class ChatMessage(
@@ -113,7 +112,7 @@ class ModelDownloader(private val context: Context) {
     private val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
 
     fun startDownload(model: ChatModel): Long {
-        val modelFileName = "${model.id}.gguf"
+        val modelFileName = "${model.id}.tflite"
         val request = DownloadManager.Request(Uri.parse(model.downloadUrl))
             .setTitle("Downloading ${model.name}")
             .setDescription("Downloading AI model file...")
@@ -123,26 +122,25 @@ class ModelDownloader(private val context: Context) {
         return downloadManager.enqueue(request)
     }
 
-    fun getDownloadProgress(downloadId: Long): Int {
+    fun getDownloadStatus(downloadId: Long): Pair<Int, Int> {
         val query = DownloadManager.Query().setFilterById(downloadId)
-        var progress = 0
         downloadManager.query(query)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val statusIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
                 val status = cursor.getInt(statusIndex)
 
-                if (status == DownloadManager.STATUS_RUNNING) {
-                    val totalBytesIndex = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                    val downloadedBytesIndex = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                    val totalBytes = cursor.getLong(totalBytesIndex)
-                    val downloadedBytes = cursor.getLong(downloadedBytesIndex)
-                    if (totalBytes > 0) {
-                        progress = ((downloadedBytes * 100) / totalBytes).toInt()
-                    }
+                val totalBytesIndex = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val downloadedBytesIndex = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val totalBytes = cursor.getLong(totalBytesIndex)
+                val downloadedBytes = cursor.getLong(downloadedBytesIndex)
+                var progress = 0
+                if (totalBytes > 0) {
+                    progress = ((downloadedBytes * 100) / totalBytes).toInt()
                 }
+                return Pair(status, progress)
             }
         }
-        return progress
+        return Pair(DownloadManager.STATUS_FAILED, 0)
     }
 
     fun handleDownloadCompletion(downloadId: Long, onResult: (isSuccess: Boolean, localPath: String?) -> Unit) {
@@ -153,11 +151,13 @@ class ModelDownloader(private val context: Context) {
                 val status = cursor.getInt(statusIndex)
                 if (status == DownloadManager.STATUS_SUCCESSFUL) {
                     val modelId = ModelManager.models.value.find { it.downloadId == downloadId }?.id ?: return
-                    val file = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "${modelId}.gguf")
+                    val file = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "${modelId}.tflite")
                     onResult(true, file.absolutePath)
                 } else {
                     onResult(false, null)
                 }
+            } else {
+                onResult(false, null)
             }
         }
     }
@@ -165,10 +165,15 @@ class ModelDownloader(private val context: Context) {
 
 object ModelManager {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     private val initialModels = listOf(
-        ChatModel(id = "gemma", name = "Gemma 2B", description = "Google's Gemma 2B model (~1.5GB)", icon = Icons.Filled.Star, downloadUrl = "https://huggingface.co/lmstudio-community/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf"),
-        ChatModel(id = "phi3", name = "Phi-3 Mini", description = "Microsoft's Phi-3 Mini model (~2.3GB)", icon = Icons.Filled.Bolt, downloadUrl = "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf/resolve/main/Phi-3-mini-4k-instruct-q4.gguf"),
-        ChatModel(id = "mistral", name = "Mistral 7B", description = "Mistral AI's 7B Instruct model (~4.4GB)", icon = Icons.Filled.SmartToy, downloadUrl = "https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.2-GGUF/resolve/main/mistral-7b-instruct-v0.2.Q4_K_M.gguf")
+        ChatModel(
+            id = "gemma-2b-it-gpu",
+            name = "Gemma 2B (GPU)",
+            description = "Google's Gemma 2B model (~1.4GB)",
+            icon = Icons.Filled.Star,
+            downloadUrl = "https://storage.googleapis.com/mediapipe-models/llm_inference/gemma_2b_it_gpu/1/gemma_2b_it_gpu.tflite"
+        )
     )
 
     private val _models = MutableStateFlow(initialModels)
@@ -183,8 +188,8 @@ object ModelManager {
             }
             _models.update { currentModels ->
                 currentModels.map {
-                    val destinationFile = File(storageDir, "${it.id}.gguf")
-                    if (destinationFile.exists()) {
+                    val destinationFile = File(storageDir, "${it.id}.tflite")
+                    if (destinationFile.exists() && destinationFile.length() > 0) {
                         it.copy(isDownloaded = true, localPath = destinationFile.absolutePath)
                     } else {
                         it
@@ -202,13 +207,23 @@ object ModelManager {
         }
 
         coroutineScope.launch {
-            var progress = 0
-            while (isActive && progress < 100) {
-                progress = downloader.getDownloadProgress(downloadId)
+            var isDownloadRunning = true
+            while (isActive && isDownloadRunning) {
+                val (status, progress) = downloader.getDownloadStatus(downloadId)
+
                 _models.update { currentModels ->
-                    currentModels.map { if (it.downloadId == downloadId) it.copy(downloadProgress = progress) else it }
+                    currentModels.map {
+                        if (it.downloadId == downloadId) {
+                            it.copy(downloadProgress = progress)
+                        } else {
+                            it
+                        }
+                    }
                 }
-                if (progress == 100) break
+
+                if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
+                    isDownloadRunning = false
+                }
                 delay(500)
             }
         }
@@ -223,7 +238,7 @@ object ModelManager {
                         if (isSuccess && localPath != null) {
                             it.copy(isDownloading = false, isDownloaded = true, localPath = localPath, downloadProgress = 100)
                         } else {
-                            it.copy(isDownloading = false, downloadProgress = 0) // Reset on failure
+                            it.copy(isDownloading = false, downloadProgress = 0)
                         }
                     } else {
                         it
@@ -248,7 +263,6 @@ class MainActivity : ComponentActivity() {
             ChatbotTheme {
                 val context = LocalContext.current
 
-                // --- NEW: Handle download completion events by delegating to ModelManager ---
                 DisposableEffect(Unit) {
                     downloadReceiver = object : BroadcastReceiver() {
                         override fun onReceive(context: Context, intent: Intent) {
@@ -347,7 +361,6 @@ fun ModelCard(model: ChatModel, onClick: () -> Unit) {
                 Text(model.description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
             }
             Spacer(Modifier.width(16.dp))
-            // --- NEW: Show LinearProgressIndicator with percentage ---
             if (model.isDownloading) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     LinearProgressIndicator(progress = { model.downloadProgress / 100f }, modifier = Modifier.width(80.dp))
